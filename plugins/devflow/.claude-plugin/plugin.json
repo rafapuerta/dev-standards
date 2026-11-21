@@ -1,0 +1,7 @@
+{
+  "name": "devflow",
+  "version": "0.2.0",
+  "description": "Development standard: blocking lint/secret/semgrep gates, no-AI-attribution guard, role skills and read-only reviewer/QA/UI-critic/security agents.",
+  "author": { "name": "Rafa Puerta" },
+  "license": "MIT"
+}

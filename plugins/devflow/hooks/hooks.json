@@ -1,0 +1,39 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "for p in python3 python; do \"$p\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1 && exec \"$p\" \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"; done; echo 'devflow: no Python 3.8+ on PATH, hook skipped (run scripts/doctor.py)' >&2; exit 1",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "for p in python3 python; do \"$p\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1 && exec \"$p\" \"${CLAUDE_PLUGIN_ROOT}/hooks/lint_file.py\"; done; echo 'devflow: no Python 3.8+ on PATH, hook skipped (run scripts/doctor.py)' >&2; exit 1",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "for p in python3 python; do \"$p\" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1 && exec \"$p\" \"${CLAUDE_PLUGIN_ROOT}/hooks/gate.py\"; done; echo 'devflow: no Python 3.8+ on PATH, hook skipped (run scripts/doctor.py)' >&2; exit 1",
+            "timeout": 240
+          }
+        ]
+      }
+    ]
+  }
+}

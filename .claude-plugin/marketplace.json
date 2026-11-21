@@ -1,0 +1,16 @@
+{
+  "name": "dev-standards",
+  "owner": {
+    "name": "Rafa Puerta"
+  },
+  "metadata": {
+    "description": "devflow: a development standard for Claude Code agents with blocking gates and independent review roles."
+  },
+  "plugins": [
+    {
+      "name": "devflow",
+      "source": "./plugins/devflow",
+      "description": "Development standard: blocking lint/secret/semgrep gates, no-AI-attribution guard, role skills and read-only reviewer/QA/UI-critic/security agents."
+    }
+  ]
+}
