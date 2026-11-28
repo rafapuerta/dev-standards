@@ -22,8 +22,18 @@ When in doubt, pick the higher tier. Tiers add up: a UI change to a login page i
 2. **Plan** (author, main context). Use `devflow:plan-feature` for T1+ and also `devflow:plan-ui` for T2. The output is **acceptance criteria that can be checked**, each with *how* it will be verified, plus the full list of places the change touches (callers, tests, fixtures, config, exports). For T2/T3, show the plan to the human before building.
    **Design first** when the change has open design decisions (a new service or subsystem, an architecture change, several valid designs, or T3 with real trade-offs): run a design-first flow before `plan-feature` (the `egm` plugin if installed: `/egm:egm-brainstorm` → `/egm:egm-draft` → `/egm:egm-review`; otherwise a short written design with the options and trade-offs); the human approves the design, then `plan-feature` turns it into criteria. Not for fixes or changes with an obvious design: it is slow and launches many reviewers.
 3. **Build** the smallest complete change: reuse what exists, no speculative options or abstractions, and finish every caller and test the change breaks. For web UI and client-side JS, follow the `modern-web-guidance` guides when that plugin is installed (listed in the plan for T2): prefer the native platform feature (`<dialog>`, Popover, container queries, `Intl`…) over hand-rolled JS or a new dependency.
+   **Bug fixes: root cause before any fix.** Reproduce the symptom, read the whole error, check what changed recently, and in a multi-part system (client → API → DB, CI → build → deploy) log what crosses each boundary to find where it breaks. Write a test that fails for that cause, then fix it once in the shared code. If two fixes have failed, stop and investigate again instead of trying a third.
 4. **Per-edit gate** (automatic, `lint_file.py`): syntax errors, undefined names (ruff), shellcheck errors and the project's eslint. A failure blocks: fix it now.
 5. **Verify** (author): run the real test suite. Add one small test or assert-based self-check for each new non-trivial piece of logic. For T2, run `ui-check` and **look at the screenshots**.
+   **No claim without fresh evidence.** Before saying done, fixed or passing, run the command that proves it in this turn and read its output. "Should", "probably" or "seems to" in a report means it was not verified.
+
+   | Claim | Proof | Not proof |
+   |---|---|---|
+   | Tests pass | test output from this turn, 0 failures | an earlier run, "should pass" |
+   | Bug fixed | the original symptom, re-run, no longer happens | the code changed |
+   | Build works | the build exits 0 | the linter passes |
+   | A subagent did X | `git diff` / `git status` shows it | the subagent's own report |
+   | Criteria met | each criterion checked one by one | the tests are green |
 6. **Independent review** (subagents, in parallel when possible):
    - `devflow:reviewer` checks the diff against the acceptance criteria and the callers;
    - `devflow:qa` checks every criterion with evidence;
@@ -31,7 +41,8 @@ When in doubt, pick the higher tier. Tiers add up: a UI change to a login page i
    - `devflow:security` (T3).
    Give each one the acceptance criteria and the diff range, not your opinion of the change.
 7. **Answer every finding** with *fixed* (and how) or *not applicable because…*. If a fix is non-trivial, re-run the relevant role.
-8. **Final gate** (automatic, `gate.py` on Stop, `guard.py` on commit): gitleaks and semgrep (ERROR level) on the files this session edited, plus a reminder if UI changed after the last `ui-check`. Staged secrets block `git commit`.
+   Check each finding against the code before acting on it: is it real in this codebase (callers, platform, the reason the current code is the way it is)? Fix what is real; answer what is wrong with evidence, since pushback is a valid answer. If any item in a batch is unclear, ask before fixing the others, because items are often related. No performative agreement.
+8. **Final gate** (automatic, `gate.py` on Stop, `guard.py` on commit): gitleaks and semgrep (ERROR level) on the files this session edited, plus a reminder if UI changed after the last `ui-check`. Staged secrets block `git commit`. **Stage and commit in separate commands**: first `git add <files>`, then `git commit` with only message, author or signature options. A commit command may only `cd` (chained with `&&`) before the commit: one that stages (`git add … &&`, `-a`, paths, `--pathspec-from-file`), runs other git steps first, changes which repo or index git uses (`GIT_*`, `--git-dir`, `-c` beyond identity and signing, aliases) or moves with an unresolvable `cd` is refused, because the scan must see exactly what gets committed. `git commit-tree` and `git fast-import` are refused, and so is `git config` of settings that make git run a program (hooks path, fsmonitor, pagers, diff and merge drivers, filters, aliases, includes, credential helpers). Edits to git's own files (`.git/`, a separate git dir, the hooks directory) are refused too. This is a guardrail against mistakes, not a sandbox: it cannot see git hooks or config that already exist in the repo, files written into `.git/` by shell redirection, git commands inside a script file or obfuscated quoting, programs running in the background, commits made by `merge`, `cherry-pick`, `rebase`, `revert` or `am`, a `git-<name>` program on PATH that commits, or Git LFS content (only its pointers are in git). Keep server-side secret scanning on the remotes.
 9. **Report honestly**: what was verified and how, what was not, and the risks that remain. Never claim a test or check that was not run.
 
 ## 3. Role contract (what every judging role returns)
@@ -40,6 +51,7 @@ When in doubt, pick the higher tier. Tiers add up: a UI change to a login page i
 - **Findings**, most severe first. Each one has: severity (`blocker` / `major` / `minor`), location (`file:line`, URL or screenshot and area), a concrete failure scenario (input or state → wrong result) and a suggested fix.
 - **Evidence** for every claim: the command that was run and its relevant output, the file and line read, or the screenshot looked at. "Looks fine" is not evidence.
 - No edits. A role that wants to fix something writes it as a finding.
+- **Model per role**: `reviewer` and `security` use the session's model (`model: inherit`), since a missed bug or hole costs more than the tokens; `qa` and `ui-critic` run on `sonnet`, since running the checks and applying a written checklist does not need the largest model.
 
 ## 4. Never cut
 

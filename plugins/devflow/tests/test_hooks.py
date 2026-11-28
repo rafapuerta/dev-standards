@@ -118,13 +118,13 @@ def test_gate_nags_on_unchecked_ui(tmp_path):
     "git -C sub add ../cfg.py && git commit -m x",
 ])
 def test_guard_blocks_secret_added_in_same_command(tmp_path, cmd):
-    # The hook runs before the command: nothing is staged yet, the paths being added must be scanned.
+    # Staging in the commit's own command is refused: the scan could not see what the add stages.
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "keep.txt").write_text("x\n")
     (tmp_path / ("sub" if "sub &&" in cmd else ".") / "cfg.py").write_text(f'TOKEN = "{FAKE_TOKEN}"\n')
     rc, err = hook("guard.py", {"tool_name": "Bash", "cwd": str(tmp_path), "tool_input": {"command": cmd}})
-    assert rc == 2 and "gitleaks" in err
+    assert rc == 2 and "stage in a separate command" in err, err
 
 
 @needs("gitleaks")
@@ -141,7 +141,12 @@ def test_guard_blocks_commit_all_with_tracked_secret(tmp_path):
 def test_guard_clean_commit_passes(tmp_path):
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "a.txt").write_text("hello\n")
-    assert hook("guard.py", {"tool_name": "Bash", "cwd": str(tmp_path), "tool_input": {"command": "git add a.txt && git commit -m x"}})[0] == 0
+    assert hook("guard.py", {"tool_name": "Bash", "cwd": str(tmp_path), "tool_input": {"command": "git add a.txt && git commit -m x"}})[0] == 2
+    subprocess.run(["git", "add", "a.txt"], cwd=tmp_path, check=True)
+    for cmd in ("git commit -m x", "git commit -m 'fix: a, b' 2>&1", "git commit -q -m x > /dev/null && git push",
+                "git commit -m x &>/dev/null; git tag v1", "git commit -s -S --no-verify --author='A <a@b>' -mmsg"):
+        rc, err = hook("guard.py", {"tool_name": "Bash", "cwd": str(tmp_path), "tool_input": {"command": cmd}})
+        assert rc == 0, (cmd, err)
 
 
 @needs("semgrep")
@@ -234,7 +239,7 @@ def test_guard_scans_tracked_secret_for_wrapped_commit_all(tmp_path, cmd):
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], cwd=tmp_path, check=True)
     f.write_text(f'TOKEN = "{FAKE_TOKEN}"\n')
     rc, err = hook("guard.py", {"tool_name": "Bash", "cwd": str(tmp_path), "tool_input": {"command": cmd}})
-    assert rc == 2 and "gitleaks" in err
+    assert rc == 2 and "stage in a separate command" in err, err
 
 
 def _repo(path, cfg=None):
@@ -452,6 +457,346 @@ def test_guard_cd_options_still_scan_target(tmp_path, cd):
     (tmp_path / "a").mkdir()
     b = _repo(tmp_path / "b")
     (b / "cfg.py").write_text(f'TOKEN = "{FAKE_TOKEN}"\n')
-    rc, err = hook("guard.py", {"tool_name": "Bash", "cwd": str(tmp_path),
-                                "tool_input": {"command": f"{cd} && git add . && git commit -m x"}})
-    assert rc == 2 and "gitleaks" in err
+    subprocess.run(["git", "add", "cfg.py"], cwd=b, check=True)
+    rc, err = hook("guard.py", {"tool_name": "Bash", "cwd": str(tmp_path), "tool_input": {"command": f"{cd} && git commit -m x"}})
+    assert rc == 2 and "gitleaks" in err, err
+
+
+# --- stage first, then commit: the commit's content is exactly the index the hook scans ---
+
+def _staged_secret_repo(path, name="cfg.py"):
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    (path / "t.py").write_text("x = 1\n")
+    subprocess.run(["git", "add", "t.py"], cwd=path, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "com" + "mit", "-qm", "init"], cwd=path, check=True)
+    f = path / name
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_bytes(f'TOKEN = "{FAKE_TOKEN}"\n'.encode())
+    subprocess.run(["git", "add", "-f", "--", name], cwd=path, check=True)
+    return path
+
+
+def _guard(cwd, cmd):
+    return hook("guard.py", {"tool_name": "Bash", "cwd": str(cwd), "tool_input": {"command": cmd}})
+
+
+@needs("gitleaks")
+@pytest.mark.parametrize("name", ["cfg.py", "é.py", "dir with space/cfg.py", "sub/__pycache__/x.pyc"])
+def test_guard_scans_the_staged_index(tmp_path, name):
+    repo = _staged_secret_repo(tmp_path / "r", name)
+    rc, err = _guard(repo / "sub" if (repo / "sub").is_dir() else repo, "git commit -m x")
+    assert rc == 2 and "gitleaks found secrets" in err, err
+
+
+@needs("gitleaks")
+def test_guard_scan_ignores_repo_attributes_and_gitleaks_config(tmp_path):
+    repo = _staged_secret_repo(tmp_path / "r")
+    (repo / ".gitattributes").write_text("*.py -diff binary\n")
+    (repo / ".gitleaksignore").write_text("cfg.py:github-pat:1\n")
+    (repo / ".gitleaks.toml").write_text("[allowlist]\npaths = ['.*']\n")
+    subprocess.run(["git", "config", "diff.x.textconv", "true"], cwd=repo, check=True)
+    rc, err = _guard(repo, "git commit -m x")
+    assert rc == 2 and "gitleaks found secrets" in err, err
+
+
+@needs("gitleaks")
+def test_guard_blocks_gitleaks_allow_marker(tmp_path):
+    repo = _staged_secret_repo(tmp_path / "r")
+    (repo / "cfg.py").write_text(f'TOKEN = "{FAKE_TOKEN}"  # gitleaks' + ':allow\n')
+    subprocess.run(["git", "add", "cfg.py"], cwd=repo, check=True)
+    rc, err = _guard(repo, "git commit -m x")
+    assert rc == 2 and "gitleaks" + ":allow" in err, err
+
+
+@needs("gitleaks")
+def test_guard_scans_every_repo_the_command_commits_in(tmp_path):
+    a = _staged_secret_repo(tmp_path / "a")
+    b = tmp_path / "b"
+    subprocess.run(["git", "init", "-q", str(b)], check=True)
+    rc, err = _guard(b, f"git -C {a} com" + "mit -m x && git commit -m y")
+    assert rc == 2 and "gitleaks found secrets" in err and str(a) in err, err
+
+
+@needs("gitleaks")
+@pytest.mark.parametrize("cmd,why", [
+    ("git commit -am x", "-a"),
+    ("git commit -m x t.py", "paths"),
+    ("git commit -i -m x t.py", "-i"),
+    ("git commit --pathspec-from-file=list -m x", "--pathspec-from-file"),
+    ("git commit --pathspec-from=list -m x", "--pathspec-from"),          # an abbreviation git would expand
+    ("git commit -Sabc -m x", None),                                       # -S takes the key: allowed
+    ("git add t.py && git commit -m x", "git add"),
+    ("printf 'cfg.py\\n' | xargs git add && git commit -m x", "git add"),
+    ("git checkout stash@{0} -- t.py && git commit -m x", "git checkout"),
+    ("git restore --staged --source=HEAD t.py && git commit -m x", "git restore"),
+    ("git config alias.ci 'com" + "mit -a' && git commit -m x", "git config"),
+    ("git -c alias.x='com" + "mit -a' x -m y", "alias"),
+    ("GIT_INDEX_FILE=/tmp/i git commit -m x", "GIT_"),
+    ("env GIT_INDEX_FILE=/tmp/i git commit -m x", "GIT_"),
+    ("git --git-dir=.git commit -m x", "--git-dir"),
+    ("cd && git commit -m x", "cd"),
+    ("cd - && git commit -m x", "cd -"),
+    ("(cd sub && git status) && git commit -m x", "before the"),
+    ("git apply --cached p.diff && git commit -m x", "git apply"),
+])
+def test_guard_refuses_commits_that_stage_or_redirect(tmp_path, cmd, why):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "sub").mkdir()
+    (repo / "t.py").write_text("x = 1\n")
+    rc, err = _guard(repo, cmd)
+    if why is None:
+        assert "stage in a separate command" not in err, err
+    else:
+        assert rc == 2 and why in err, (cmd, err)
+
+
+@needs("gitleaks")
+def test_guard_blocks_configured_alias_that_commits(tmp_path):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "config", "alias.ci", "com" + "mit -a"], cwd=repo, check=True)
+    rc, err = _guard(repo, "git ci -m x")
+    assert rc == 2 and "alias" in err, err
+
+
+def test_guard_does_not_scan_commands_without_a_commit(tmp_path):
+    for cmd in ("grep -rn 'git commit' .", "git log --grep com" + "mit"):
+        rc, err = _guard(tmp_path, cmd)  # not a repo: a scan would fail and block
+        assert rc == 0, (cmd, err)
+
+
+def test_guard_attribution_checks_every_dir_reached(tmp_path):
+    allowed = _repo(tmp_path / "allowed", '{"ai_attribution": "allow"}')
+    strict = _repo(allowed / "vendor" / "strict")
+    msg = shlex.quote("x\n\n" + TRAILER)
+    for cmd in (f"cd vendor/strict && gh pr create --body {msg}", f"git -C {strict} tag -a v1 -m {msg}",
+                f"cd vendor/strict && git tag -a v1 -m {msg} && cd ../..",
+                f"if true; then cd vendor/strict; fi; git tag -a v1 -m {msg}"):
+        rc, err = _guard(allowed, cmd)
+        assert rc == 2 and "attribution" in err, cmd
+
+
+@needs("gitleaks")
+@pytest.mark.parametrize("cmd,why", [
+    ("git stage cfg2.py && git commit -m x", "git stage"),
+    ("git update-index --add cfg2.py && git commit -m x", "git update-index"),
+    ("git read-tree HEAD && git commit -m x", "git read-tree"),
+    ("git -c diff.external='sh -c true' diff && git commit -m x", "diff.external"),
+    ("git -c core.fsmonitor='true' status && git commit -m x", "core.fsmonitor"),
+    ("git -c core.hooksPath=/tmp git commit -m x", "core.hooksPath"),
+    ("git diff --output=f && git commit -m x", "--output"),
+    ("`which git` com" + "mit -m x", "substitution"),
+    ("$(which git) com" + "mit -m x", "cannot see"),
+    ("env -S'git com" + "mit -m x'", "env -S"),
+    ("true || cd sub; git commit -m x", "chained with"),
+    ("cd sub & git commit -m x", "chained with"),
+    ("cd sub extra; git commit -m x", "cd sub extra"),
+    ("git -c include.path=/tmp/x.cfg ci -m x", "include.path"),
+])
+def test_guard_refuses_round2_bypasses(tmp_path, cmd, why):
+    repo = _staged_secret_repo(tmp_path / "r")
+    (repo / "sub").mkdir()
+    rc, err = _guard(repo, cmd)
+    assert rc == 2 and why in err, (cmd, err)
+
+
+@needs("gitleaks")
+def test_guard_allows_safe_config_and_plain_git(tmp_path):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "sub").mkdir()
+    (repo / "a.txt").write_text("a\n")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+    for cmd in ("git -c user.name=A -c user.email=a@b commit -m x", "git lfs ls-files", "git foo",
+                "cd sub && git log --oneline | head", "(cd sub && git status)", "cat <<'MD'\nit's git\nMD", "git status  # it's fine"):
+        _, err = _guard(repo, cmd)
+        assert "stage in a separate command" not in err and "cannot read" not in err, (cmd, err)
+
+
+@needs("gitleaks")
+def test_guard_blocks_alias_chain_and_quoted_alias(tmp_path):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "config", "alias.a", "b"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "alias.b", "com" + "mit"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "alias.q", '"com"mit'], cwd=repo, check=True)
+    subprocess.run(["git", "config", "alias.st", "status -s"], cwd=repo, check=True)
+    for cmd in ("git a -m x", "git q -m x"):
+        rc, err = _guard(repo, cmd)
+        assert rc == 2 and "alias" in err, (cmd, err)
+    assert _guard(repo, "git st")[0] == 0  # an alias to a read-only command is fine
+
+
+@needs("gitleaks")
+def test_guard_scans_added_lines_starting_with_plus(tmp_path):
+    repo = _staged_secret_repo(tmp_path / "r")
+    (repo / "cfg.py").write_text(f'++TOKEN = "{FAKE_TOKEN}"\n')
+    subprocess.run(["git", "add", "cfg.py"], cwd=repo, check=True)
+    rc, err = _guard(repo, "git commit -m x")
+    assert rc == 2 and "gitleaks found secrets" in err, err
+
+
+@needs("gitleaks")
+def test_guard_allows_commit_that_removes_a_secret(tmp_path):
+    repo = _staged_secret_repo(tmp_path / "r")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "com" + "mit", "-qm", "leak"], cwd=repo, check=True)
+    (repo / "cfg.py").write_text('TOKEN = os.environ["TOKEN"]\n')
+    subprocess.run(["git", "add", "cfg.py"], cwd=repo, check=True)
+    rc, err = _guard(repo, "git commit -m 'use env'")
+    assert rc == 0, err
+
+
+@needs("gitleaks")
+def test_guard_does_not_run_repo_fsmonitor(tmp_path):
+    repo = _staged_secret_repo(tmp_path / "r")
+    marker = tmp_path / "ran"
+    script = tmp_path / "fsm.sh"
+    script.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    script.chmod(0o755)
+    subprocess.run(["git", "config", "core.fsmonitor", str(script)], cwd=repo, check=True)
+    _guard(repo, "git commit -m x")
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("name", [".git/hooks/pre-commit", ".git/config"])
+def test_guard_refuses_edits_inside_dot_git(tmp_path, name):
+    rc, err = hook("guard.py", {"tool_name": "Write", "cwd": str(tmp_path),
+                                "tool_input": {"file_path": str(tmp_path / name), "content": "x"}})
+    assert rc == 2 and ".git" in err, err
+
+
+@needs("gitleaks")
+@pytest.mark.parametrize("cmd,why", [
+    ("git update-ref HEAD $(git com" + "mit-tree $(git write-tree) -p HEAD -m x)", "update-ref"),
+    ("git com" + "mit-tree HEAD^{tree} -m x", "com" + "mit-tree"),
+    ("git --attr-source HEAD com" + "mit -m x", "gitleaks found secrets"),
+    ("git status && git commit -m x", "before the"),
+    ("echo -a | xargs git commit -m x", "xargs"),
+    ("git config diff.external ./x.sh", "diff.external"),
+    ("git config core.hooksPath .husky", "core.hooksPath"),
+    ("git config --local alias.ci 'com" + "mit -a'", "alias.ci"),
+    ("git config set filter.x.clean cat", "filter.x.clean"),
+    ("set -P; cd sub && git commit -m x", "'set'"),
+])
+def test_guard_refuses_round3_bypasses(tmp_path, cmd, why):
+    repo = _staged_secret_repo(tmp_path / "r")
+    (repo / "sub").mkdir()
+    rc, err = _guard(repo, cmd)
+    assert rc == 2 and why in err, (cmd, err)
+
+
+@needs("gitleaks")
+def test_guard_allows_harmless_config_and_heredoc_bodies(tmp_path):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.txt").write_text("a\n")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+    for cmd in ("git config user.name A", "git config --get alias.ci", "git config --list",
+                "git config --unset core.hooksPath", "git config core.hooksPath", "git commit -F - <<'EOF'\nfix: thing\nEOF"):
+        rc, err = _guard(repo, cmd)
+        assert rc == 0, (cmd, err)
+
+
+@needs("gitleaks")
+@pytest.mark.parametrize("form", ["git -C {link}/.. git commit -m x", "cd -P {link}/.. && git commit -m x"])
+def test_guard_follows_symlinks_like_git_and_cd_P(tmp_path, form):
+    other = _staged_secret_repo(tmp_path / "other")
+    (other / "sub").mkdir()
+    here = tmp_path / "here"
+    subprocess.run(["git", "init", "-q", str(here)], check=True)
+    (here / "link").symlink_to(other / "sub")
+    rc, err = _guard(here, form.format(link="link"))
+    assert rc == 2 and "gitleaks found secrets" in err and str(other) in err, err
+
+
+@needs("gitleaks")
+def test_guard_still_scans_when_no_commit_step_is_found(tmp_path):
+    repo = _staged_secret_repo(tmp_path / "r")
+    rc, err = _guard(repo, "git log --grep com" + "mit")
+    assert rc == 2 and "gitleaks found secrets" in err, err
+
+
+@pytest.mark.parametrize("rel", [".GIT/config", ".git./hooks/pre-commit", "gd/hooks/pre-commit", "gd/config"])
+def test_guard_refuses_edits_to_git_internals(tmp_path, rel):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", "--separate-git-dir", str(repo / "gd"), str(repo)], check=True)
+    rc, err = hook("guard.py", {"tool_name": "Write", "cwd": str(repo),
+                                "tool_input": {"file_path": str(repo / rel), "content": "x"}})
+    assert rc == 2 and "git's own files" in err, (rel, err)
+
+
+def test_guard_allows_edits_next_to_git(tmp_path):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for rel in (".github/workflows/ci.yml", ".gitignore", "foo.git/x", "src/a.py"):
+        rc, err = hook("guard.py", {"tool_name": "Write", "cwd": str(repo),
+                                    "tool_input": {"file_path": str(repo / rel), "content": "x"}})
+        assert rc == 0, (rel, err)
+
+
+@needs("gitleaks")
+@pytest.mark.parametrize("cmd,why", [
+    ("git commit --allow-empty -qm a <<<x; git add cfg2.py; git commit -qm b", "git add"),
+    ("true <<true && git add cfg2.py\ntrue\ngit commit -qm y", "git add"),
+    ("git commit -m a <<EOF; git commit -qam b\nmsg\nEOF", "-a"),
+    ("git commit -m x && cat <<<y && git -c core.hooksPath=/tmp/h git commit -m z", "core.hooksPath"),
+    ("CDPATH=/tmp; cd sub && git commit -qm x", "cd sub"),
+])
+def test_guard_refuses_round4_bypasses(tmp_path, cmd, why):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "sub").mkdir()
+    rc, err = _guard(repo, cmd)
+    assert rc == 2 and why in err, (cmd, err)
+
+
+@pytest.mark.parametrize("cmd,why", [
+    ("git config core.hooksPath list", "core.hooksPath"),
+    ("git config --rename-section x core", "renaming"),
+    ("git config rename-section x core", "renaming"),
+    ("K=core.hooksPath; git config $K hk", "cannot read"),
+    ("echo core.hooksPath hk | xargs git config", "xargs"),
+    ("sh -c 'git config core.hooksPath hk'", "another program"),
+    ("git config -e", "editing"),
+    ("git config trailer.x.cmd 'git add .'", "trailer.x.cmd"),
+    ("git config hook.pre.command x", "hook.pre.command"),
+])
+def test_guard_refuses_config_that_runs_programs(tmp_path, cmd, why):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    rc, err = _guard(repo, cmd)
+    assert rc == 2 and why in err and "stage in a separate command" not in err, (cmd, err)
+
+
+@needs("gitleaks")
+@pytest.mark.parametrize("cmd,why", [
+    ("true <<EOF\necho '\nEOF\ngit add cfg2.py && git commit -qm x # '", "multi-line"),
+    ("echo x # '\ngit add cfg2.py && git commit -qm x # '", "multi-line"),
+    ("true <<EOF\necho '\nEOF\ngit config core.hooksPath hk # '", "multi-line"),
+    ("git config --fil .git/config core.hooksPath hk", "--fil"),
+    ("git config set --fil .git/config core.hooksPath hk", "--fil"),
+    ("git config --comm c core.hooksPath hk", "--comm"),
+    ("git config --rename x core", "--rename"),
+    ("git config --edi", "--edi"),
+    ("printf -v CDPATH %s /tmp; cd sub && git commit -qm x", "cd sub"),
+    ("true ${CDPATH:=/tmp}; cd sub && git commit -qm x", "cd sub"),
+])
+def test_guard_refuses_round5_bypasses(tmp_path, cmd, why):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "sub").mkdir()
+    rc, err = _guard(repo, cmd)
+    assert rc == 2 and why in err, (cmd, err)
+
+
+@needs("gitleaks")
+def test_guard_allows_multiline_commit_messages(tmp_path):
+    repo = tmp_path / "r"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "a.txt").write_text("a\n")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+    for cmd in ("git commit -m \"$(cat <<'EOF'\nfix: a\n\nbody it's fine\nEOF\n)\"", "git commit -m 'line 1\n\nline 2'",
+                "git config --global --get user.name", "git config --show-origin --list"):
+        rc, err = _guard(repo, cmd)
+        assert rc == 0, (cmd, err)

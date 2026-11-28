@@ -19,10 +19,11 @@ def load_input():
         return {}
 
 
-def run(cmd, cwd=None, timeout=90, stdin=None):
-    """Run a command, return (returncode, combined output). Missing binary -> (None, '')."""
+def run(cmd, cwd=None, timeout=90, stdin=None, env=None):
+    """Run a command, return (returncode, combined output). Missing binary -> (None, ''). env: extra variables."""
     try:
-        p = subprocess.run(cmd, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, cwd=cwd, input=stdin, capture_output=True, text=True, env={**os.environ, **env} if env else None,
+                           errors="replace", timeout=timeout)  # replace: tools echo bytes from binary files (gitleaks matches)
     except OSError:  # missing binary, or a cwd that is a file / not reachable
         return None, ""
     except subprocess.TimeoutExpired:
